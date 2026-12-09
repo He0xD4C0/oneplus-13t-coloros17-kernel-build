@@ -54,7 +54,7 @@ jobs:
           name: susfs-source-preflight
           path: /mnt/work/susfs-source-report/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   build:
     name: 双配置门禁与原生 SUSFS 编译
@@ -138,6 +138,36 @@ jobs:
           set -euo pipefail
           python3 ci-verify-susfs-artifacts.py 2>&1 | tee /mnt/work/artifact-verification.log
 
+      - name: 收集内核 kit（Module.symvers，供重编 vendor 模块使用）
+        if: ${{ inputs.skip_build == 'false' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /mnt/work/kernel-kit
+          D="$TREE_ROOT/kernel_platform/out/msm-kernel-sun-perf/dist"
+          cp "$D/Image" "$D/System.map" /mnt/work/kernel-kit/
+          SRC=$(find "$TREE_ROOT" -name Module.symvers -printf "%T@ %p\n" 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)
+          if [ -n "$SRC" ] && [ -f "$SRC" ]; then
+            cp "$SRC" /mnt/work/kernel-kit/Module.symvers
+            echo "Module.symvers: $SRC（$(wc -l < "$SRC") 行）"
+          else
+            echo "::warning::没有找到 Module.symvers，重编 vendor 模块会缺少 CRC 输入"
+          fi
+
+      - name: 模块 CRC 门禁（只有编出 .ko 时才执行）
+        if: ${{ inputs.skip_build == 'false' }}
+        run: |
+          set -euo pipefail
+          D="$TREE_ROOT/kernel_platform/out/msm-kernel-sun-perf/dist"
+          KO=$(find "$TREE_ROOT" -name "*.ko" -path "*dist*" | head -1 || true)
+          if [ -z "$KO" ]; then
+            echo "本次没有编出 vendor 模块（RECOMPILE_EXT_MODULE=0），跳过 CRC 门禁"
+            exit 0
+          fi
+          DIR=$(dirname "$KO")
+          echo "模块目录：$DIR（$(find "$DIR" -name '*.ko' | wc -l) 个 .ko）"
+          python3 ci-check-module-crc.py --system-map "$D/System.map" --image "$D/Image" \
+            --modules-dir "$DIR" --report /mnt/work/module-crc-report.json 2>&1 | tee /mnt/work/module-crc.log
+
       - name: 保留构建产物和完整失败证据
         if: always()
         uses: actions/upload-artifact@v7.0.2
@@ -157,7 +187,10 @@ jobs:
             /mnt/work/config.log
             /mnt/work/build.log
             /mnt/work/artifact-verification.log
+            /mnt/work/kernel-kit/
+            /mnt/work/module-crc.log
+            /mnt/work/module-crc-report.json
             /mnt/work/susfs-install-report/
             /mnt/work/susfs-build-verification/
           if-no-files-found: warn
-          retention-days: 14
+          retention-days: 7

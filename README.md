@@ -112,6 +112,29 @@ KMI 白名单校验（它假定受保护导出只对已签名模块可见）。�
 不透传 `EXTRA_KBUILD_ARGS` 里的 `--nokmi_symbol_list_violations_check`（run 45111671207 实测无效）。
 run 45100799685 就是被这条挡住的，编译本身跑完了 1h38m。
 
+## 模块与内核的 modversions 一致性
+
+`ci-check-module-crc.py` 在刷机前判定「这批 vendor `.ko` 能不能装进这个内核」：从 `Image`
+的 `__ksymtab`/`__kcrctab` 重建导出符号 CRC，再读每个 `.ko` 的 `__versions` 逐条比对，
+同批模块互相提供的符号按 AOSP 口径视为满足（不看 `.ko` 数量，看符号引用总数）。
+
+对照实测（2026-12，`17.0.0.104` 全量包里的 520 个 `.ko` vs 本仓库构建的 `kpm,container` 内核）：
+
+| 组 | 模块 | 符号引用 | 匹配 | CRC 不符 | 内核未导出 |
+|---|---:|---:|---:|---:|---:|
+| vermagic 与本内核相同 | 160 | 9,112 | 4,574 | 3,558 | 980 |
+| vermagic 带 `-g1524d9b076be` | 360 | 16,950 | 7,814 | 7,359 | 1,777 |
+| 合计 | 520 | 26,062 | 12,388 | 10,917 | 2,757 |
+
+**完全匹配 0 / 520**；520 个模块记录的 `module_layout` 都是 `0x4e276f37`，本内核导出 `0x0d094af1`，
+这一项不一致就足以让全部模块拒载。原因：本构建关闭了 `CONFIG_MODULE_SIG_PROTECT`
+（它给 `struct module` 加字段），且原厂内核另有 `GKI_DYNAMIC_TASK_STRUCT_SIZE`、
+`ARCH_WANTS_DYNAMIC_TASK_STRUCT`、`HMBIRD_SCHED`，结构布局与 `16.0.0` 源码树不同。
+
+结论：**boot 与 vendor 模块必须同源重编**，否则 520 个模块全部加载失败。
+`build-native-susfs-kernel` 已把 `Image`/`System.map`/`Module.symvers` 收进 `kernel-kit` 产物，
+并在有 `.ko` 时自动跑该门禁（无 `.ko` 时跳过，保持基线可跑）。
+
 ## KVM 与容器的实测结论
 
 - **KVM 在本机不可用，且不是配置问题**。`gki_defconfig` 里 `CONFIG_KVM=y`，内核已编入；但设备上
