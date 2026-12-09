@@ -23,8 +23,10 @@ helpers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(helpers)
 lock = json.loads((HERE / "susfs-native.lock.json").read_text(encoding="utf-8"))
 root = Path(os.environ["TREE_ROOT"]).resolve()
-if os.name != "posix" or not str(root).startswith("/mnt/work/"):
-    raise RuntimeError("此脚本只允许在云端 /mnt/work 一次性构建树运行")
+if os.name != "posix" or (not str(root).startswith("/mnt/work/")
+                          and os.environ.get("ALLOW_ANY_TREE_ROOT") != "1"):
+    raise RuntimeError("此脚本只允许在云端 /mnt/work 一次性构建树运行"
+                       "（自建机器请设 ALLOW_ANY_TREE_ROOT=1）")
 platform = root / "kernel_platform"
 report = Path("/mnt/work/susfs-install-report")
 report.mkdir(exist_ok=False)
