@@ -135,6 +135,22 @@ run 45100799685 就是被这条挡住的，编译本身跑完了 1h38m。
 `build-native-susfs-kernel` 已把 `Image`/`System.map`/`Module.symvers` 收进 `kernel-kit` 产物，
 并在有 `.ko` 时自动跑该门禁（无 `.ko` 时跳过，保持基线可跑）。
 
+## 自建机器构建与镜像重打包
+
+`selfhost/` 下是脱离 GitHub Actions 的等价流程，用于 6 小时 job 上限之外的自建机器：
+
+- `run-build.sh`：恢复两棵树到基线 → 补装配阶段的符号链接 → 装 SUSFS/SukiSU → 注入配置组 →
+  双配置门禁 → 编译 → 产物内嵌配置与门禁配置比对 → 产物复验 → 模块 CRC 门禁。
+- `status.sh`：进程状态、bazel 进度、错误摘要、最近日志、阶段标记。
+- `make-vendor-boot.sh`：把 kernel 模块布局改成设备首阶段 init 期望的扁平布局
+  （strip、`depmod`、`modules.load` 转 basename、补 `fstab.qcom`、LZ4 legacy、填充到分区大小、AVB）。
+- `make-vendor-dlkm.sh`：strip 全部模块后重建 ext4 镜像并签 AVB；未 strip 的模块会让镜像
+  超出分区（实测 240 MiB → 50 MiB，分区 139 MiB）。
+
+自建机器上要额外处理的三件事：`patch` 不认 `--batch`（RHEL 需垫片映射为 `-t`）、
+`//build:msm_kernel_extensions.bzl` 等符号链接需要手工补齐、以及显式使用
+`--spawn_strategy=processwrapper-sandbox`（树内符号链接指向工作区外的 `vendor/oplus`）。
+
 ## KVM 与容器的实测结论
 
 - **KVM 在本机不可用，且不是配置问题**。`gki_defconfig` 里 `CONFIG_KVM=y`，内核已编入；但设备上

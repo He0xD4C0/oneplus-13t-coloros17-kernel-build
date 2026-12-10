@@ -29,7 +29,11 @@ step() { printf '\n===== [%s] %s =====\n' "$(date -u +%H:%M:%S)" "$*" >>"$LOG"; 
 run() { step "$*"; "$@" >>"$LOG" 2>&1; local rc=$?; echo "[exit=$rc] $*" >>"$LOG"; return $rc; }
 
 KP="$TREE/kernel_platform"
-export PATH="$KP/prebuilts/build-tools/path/linux-x86:$PATH"
+# $STATE/bin 里放兼容垫片（例如把 --batch 映射为 -t 的 patch），优先于系统工具
+export PATH="$STATE/bin:$KP/prebuilts/build-tools/path/linux-x86:$PATH"
+# 重跑前清空 $STATE/work 的内容（上游脚本用 mkdir(exist_ok=False)，父目录必须存在）
+mkdir -p "$STATE/work"
+find "$STATE/work" -mindepth 1 -delete 2>/dev/null || true
 
 step "开始：extras=$KERNEL_EXTRAS ext_modules=$RECOMPILE_EXT_MODULE tree=$TREE"
 if [ ! -f "$KP/oplus/build/oplus_build_kernel.sh" ]; then
@@ -42,9 +46,22 @@ if [ "${RESET_TREE:-1}" = "1" ]; then
   for r in common msm-kernel; do
     git -C "$KP/$r" checkout -- . >>"$LOG" 2>&1 || true
     git -C "$KP/$r" clean -fdq >>"$LOG" 2>&1 || true
+    git -C "$KP/$r" clean -fdXq >>"$LOG" 2>&1 || true
     echo "$r @ $(git -C "$KP/$r" rev-parse --short HEAD)" >>"$LOG"
   done
+  # 上次运行残留的 KSU 源码目录（安装脚本用 mkdir(exist_ok=False)）
+  rm -rf "$KP/KernelSU"
 fi
+
+# 0.5 补齐 ci-assemble.py 在装配阶段会建的符号链接（bazel 加载 //build:... 需要）
+for pair in "kernel_platform/build/msm_kernel_extensions.bzl:../msm-kernel/msm_kernel_extensions.bzl" \
+            "kernel_platform/.source_date_epoch_dir:common" \
+            "kernel_platform/build_with_bazel.py:msm-kernel/build_with_bazel.py"; do
+  link=${pair%%:*}; target=${pair#*:}
+  [ -e "$TREE/$link" ] && continue
+  [ -e "$TREE/$(dirname "$link")/$target" ] || continue
+  ln -sfn "$target" "$TREE/$link" && echo "建立软链接 $link -> $target" >>"$LOG"
+done
 
 # 1. 打入原生 SUSFS + SukiSU（阶段失败即停）
 python3 "$REPO/ci-install-susfs.py" >>"$LOG" 2>&1 || { echo "SUSFS/KSU 安装失败" >>"$LOG"; exit 3; }
@@ -72,6 +89,28 @@ D="$KP/out/msm-kernel-sun-perf/dist"
 if [ ! -f "$D/Image" ] || [ ! -f "$D/boot.img" ]; then
   echo "构建未产出 boot.img/Image" >>"$LOG"; exit 9
 fi
+
+# 4.5 产物与门禁配置一致性：增量构建可能留下与当前 .config 不符的旧 Image
+step "产物配置一致性"
+python3 - "$D/Image" "$KP/bazel-bin/msm-kernel/sun_perf_config/out_dir/.config" <<'PY' >>"$LOG" 2>&1
+import gzip,io,sys
+img,cfg=sys.argv[1],sys.argv[2]
+b=open(img,"rb").read(); i=b.find(b"IKCFG_ST"); j=b.find(b"IKCFG_ED",i)
+if i<0: print("产物无内嵌配置，跳过"); raise SystemExit(0)
+emb=gzip.GzipFile(fileobj=io.BytesIO(b[i+8:j])).read().decode("utf-8","replace")
+want={l.split("=")[0].strip("# "):l for l in open(cfg,encoding="utf-8",errors="replace").read().splitlines() if l.startswith("CONFIG_") or l.startswith("# CONFIG_")}
+missing=[]
+for line in emb.splitlines():
+    if not line.startswith(("CONFIG_","# CONFIG_")): continue
+    k=line.split("=")[0].strip("# ")
+    w=want.get(k)
+    if w is not None and w!=line and (line.startswith("CONFIG_") or w.startswith("CONFIG_")):
+        missing.append((k,w,line))
+print("内嵌配置与门禁配置差异项:",len(missing))
+for k,w,e in missing[:10]: print(" ",k,"门禁:",w,"产物:",e)
+if missing: raise SystemExit(3)
+PY
+if [ $? -ne 0 ]; then echo "产物与配置不一致（疑似增量缓存），本轮结果不可用" >>"$LOG"; fi
 
 # 5. 产物复验 + 模块 CRC 门禁
 python3 "$REPO/ci-verify-susfs-artifacts.py" >>"$LOG" 2>&1 || echo "产物复验未通过" >>"$LOG"
